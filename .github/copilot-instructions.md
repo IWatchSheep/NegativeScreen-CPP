@@ -2,78 +2,89 @@
 
 ## Project overview
 
-This is an unofficial C++20 port of NegativeScreen. `NegativeScreen::Core` contains the portable color-effect and matrix behavior. The Windows-only executable adds the native tray/hotkey/Magnification shell. The CLI exposes the portable core.
+This is a C++20 port of NegativeScreen. The shared `NegativeScreen::Core` library defines the portable color-effect model; the Windows executable adds the native tray/hotkey/Magnification shell, and the CLI exposes core operations.
 
-Key targets:
-- `negative_screen_core` / `NegativeScreen::Core`: matrix math, built-in effects, interpolation, configuration parsing, display controller, and HTTP protocol parser.
-- `negative_screen_cli`: list effects and transform a normalized RGBA input.
-- `negative_screen`: Windows desktop shell; on non-Windows platforms, a CLI fallback.
-- `negative_screen_tests`: offline C++ tests registered with CTest.
-- `NEGATIVE_SCREEN_ENABLE_HTTP_API`: build-time opt-in for the Windows HTTP listener; **OFF by default**.
-
-The original author is Melvyn Laïly (copyright 2011-2017); retain GPL-3.0-or-later notices and both root license files. The port does not record a confirmed source commit for its conversion baseline.
+Key targets in `CMakeLists.txt`:
+- `negative_screen_core` / alias `NegativeScreen::Core`: portable matrix, built-in effects, interpolation, and custom configuration parsing.
+- `negative_screen_cli`: command-line lookup and color application.
+- `negative_screen`: on Windows, the native tray application in `src/windows_app.cpp`; on other platforms, a fallback executable built from `main.cpp`.
+- `negative_screen_tests`: small executable-based tests registered with CTest.
 
 ## Build and test
 
-The Visual Studio generator is multi-configuration. Select the configuration with `--config` and `-C`; do not rely on `CMAKE_BUILD_TYPE` for that generator.
+Configure and build from the repository root:
 
 ```powershell
 cmake -S . -B build
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+cmake --build build
 ```
 
-CTest runs tests serially by default. Run all offline tests after code changes; do not launch the desktop executable as a test. To explicitly compile the optional API, configure a separate build with:
+Run the complete test suite:
 
 ```powershell
-cmake -S . -B build-http -DNEGATIVE_SCREEN_ENABLE_HTTP_API=ON
-cmake --build build-http --config Debug
+ctest --test-dir build --output-on-failure
 ```
 
-The optional listener is disabled unless both the build option and runtime `EnableApi=true` are set. No test should bind a live listener or change desktop colors.
+CTest defines one test (`negative_screen_tests`). Run only that test with:
 
-There is no separate formatter or linter target in CMake. `BUILD_TESTING=OFF` disables tests.
+```powershell
+ctest --test-dir build -R ^negative_screen_tests$ --output-on-failure
+```
+
+The test executable may also be run directly:
+
+```powershell
+.\build\negative_screen_tests.exe
+```
+
+The README documents these CLI checks:
+
+```powershell
+.\build\negative_screen_cli.exe --list
+.\build\negative_screen_cli.exe --apply "Simple Inversion" 1 0 0
+```
+
+There is no separate formatter or linter target in the CMake configuration.
+
+Tests can be disabled with `-DBUILD_TESTING=OFF`.
 
 ## Architecture and data flow
 
-- `include/negative_screen/negative_screen.hpp` / `src/negative_screen.cpp`: public portable API, `Matrix5x5`, 20 built-in effects, matrix operations, parsers.
-- `include/negative_screen/display_controller.hpp` / `src/display_controller.cpp`: tracks requested vs applied state, transition frames, failed-apply recovery, and adapter boundary. Use fake `DisplayAdapter` implementations for tests; never call the real Windows adapter in tests.
-- `include/negative_screen/http_protocol.hpp` / `src/http_protocol.cpp`: strict bounded request parsing and listener-address validation, with no platform networking dependency.
-- `src/windows_app.cpp`: Win32 tray/message/timer shell and native Magnification adapter.
-- `src/windows_http_api.cpp`: separately compiled Winsock worker, only with the explicit build option enabled.
-- `main.cpp`: CLI; also used as the non-Windows fallback executable source.
+`include/negative_screen/negative_screen.hpp` is the public core API and `src/negative_screen.cpp` contains all portable implementation.
 
-`Matrix5x5` is row-major `float`. Core input is RGBA plus an implicit fifth homogeneous component `1.0f`; application uses `output[column] = sum(input[row] * matrix[row][column])`. Preserve this convention and all original built-in coefficient values.
+- `Matrix5x5` is a 5x5 `float` matrix.
+- Core input is RGBA plus an implicit fifth homogeneous value `1.0f`.
+- `apply()` transforms the 5-vector using the matrix: `output[column] += input[row] * matrix[row][column]`.
+- Built-in effects are created in `builtin_effects()`. Composed effects use `multiply()`.
+- `parse_matrix()` and `parse_custom_effects()` validate and convert the original text configuration format.
+- `interpolate()` produces frames ending at the target matrix; the caller applies these over time.
 
-Matrix coefficients and core color values must be finite representable floats. CLI RGBA values must be finite and in `[0, 1]`; outputs are not clamped. Reject non-finite matrices before they reach a display adapter and report calculation overflow rather than returning infinities.
+`src/windows_app.cpp` owns the Windows-only integration:
+- A hidden Win32 message window receives tray, hotkey, timer, second-instance, and HTTP API messages.
+- The Magnification API is loaded dynamically and applies the selected matrix system-wide.
+- Configuration is loaded before the app starts; transitions are implemented by applying interpolated matrices on a `WM_TIMER`.
+- The single-instance mutex activates the existing window when another executable starts.
 
-`DisplayController` tracks the active request separately from the optional successfully applied state, and exposes recovery-required and shutdown state. Interrupted transitions begin at the last accepted matrix. An ordinary disable must not submit identity if this app has never touched the adapter. On application failure or timer setup failure after the adapter has been touched, clear the active request and attempt identity restoration; if timer setup fails before the first adapter call, cancel without changing the external display. A failed restoration blocks non-identity operations until identity succeeds. The tray's Restore Normal Colours command and required Win+Alt+R shortcut force an immediate identity attempt. After shutdown begins, reject activation and ignore tray, hotkey, timer, HTTP, and second-instance commands. Normal shutdown restores identity only if the adapter was touched, before stopping the HTTP worker.
+The HTTP API is an optional plain-text `POST` listener. It accepts `TOGGLE`, `ENABLE`, `DISABLE`, and `SET <effect name>`; it expects `http://` prefixes and is disabled by default.
 
-## Windows configuration and isolation
+## Windows configuration conventions
 
-Configuration lookup:
-1. `%APPDATA%\NegativeScreen-CPP\negativescreen-cpp.conf`
-2. `negativescreen-cpp.conf` beside this executable
-3. embedded defaults
+Configuration lookup is:
+1. `%APPDATA%\NegativeScreen\negativescreen.conf`
+2. `negativescreen.conf` beside the executable
+3. the embedded default configuration
 
-Do not read/migrate `%APPDATA%\NegativeScreen\negativescreen.conf` automatically. Original configuration can only be used after the Author explicitly copies it into a port-specific path. `ActiveOnStartup` defaults to `false`; preserve that inactive development default in both settings initialization and `default_configuration()`.
+The desktop shell also supports editing a configuration file from the tray menu. The custom-effect parser accepts effect names as keys, optional hotkeys as values, comments beginning with `#`, quoted `#` characters, and five brace-delimited matrix rows.
 
-When changing configuration behavior, keep `default_configuration()` and `load_configuration()` consistent. Property-name matching remains lowercase/case-insensitive; preserve existing fallback settings except where the documented inactive default applies.
+When changing configuration behavior, update both `default_configuration()` and `load_configuration()`, preserving lowercase property lookup and the existing fallback settings.
 
-## HTTP API safety
+## Repository-specific conventions
 
-The listener is opt-in at build time (`NEGATIVE_SCREEN_ENABLE_HTTP_API=OFF` by default) and runtime (`EnableApi=false`). Never permit wildcard or non-loopback binds; resolve hostnames and verify every bound address is IPv4 loopback. Keep the listener off the UI thread.
-
-Require a complete bounded HTTP/1.x `POST /`, exactly one valid `Content-Length`, no transfer-encoding, no `Origin` header, exact command body, and a total request/response deadline. Acknowledge only successful UI-queueing (`202 Accepted`); do not claim the display action completed. Socket waits must be cancellable and shutdown bounded. In the app shutdown path, restore the identity display matrix only if the adapter was previously touched, and do so before joining/stopping the worker.
-
-## Tests and repository conventions
-
-- Use the standalone explicit `require` / `require_near` helpers; report individual test failures instead of aborting at the first one.
-- Add focused regressions for parser strictness, numeric boundaries, and state transitions.
-- Use only fake display adapters. Avoid real desktop APIs, live HTTP listeners, or screen-color changes in tests.
-- Keep Win32/Winsock dependencies out of `negative_screen_core`.
-- Preserve `[[nodiscard]]` declarations and public C++20 types.
-- Keep MinGW runtime copying in the existing CMake block.
-- Document intentional behavioral differences from original NegativeScreen in README/review notes.
+- Keep reusable behavior in `negative_screen_core`; do not add Windows APIs or Winsock dependencies to the core target.
+- Keep `Windows`/Win32 code in `src/windows_app.cpp` and guard the Windows executable target with `WIN32`.
+- Preserve the public C++20 API and `[[nodiscard]]` declarations in `include/negative_screen/negative_screen.hpp`.
+- Matrix operations use row-major `Matrix5x5` storage. Preserve the fifth homogeneous component and existing application convention when modifying `apply()` or parsers.
+- Effect names are resolved case-insensitively by `find_effect()`; custom-effect API lookup currently uses exact names.
+- Configuration property names are parsed case-insensitively. Matrix text must contain exactly five rows and exactly five comma-separated values per row.
+- Tests are a standalone executable with explicit `require`/`require_near` helpers rather than a third-party framework. Add focused functions and invoke them from `main()`.
+- MinGW builds copy recognized runtime DLLs beside executables in `CMakeLists.txt`; no additional runtime-copy step should be added outside that existing block.

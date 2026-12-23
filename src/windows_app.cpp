@@ -5,28 +5,20 @@
 #define NOMINMAX
 #define UNICODE
 #define _UNICODE
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
 #include <winsock2.h>
 #include <ws2tcpip.h>
-#endif
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <dwmapi.h>
 
 #include "negative_screen/negative_screen.hpp"
-#include "negative_screen/display_controller.hpp"
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
-#include "windows_http_api.hpp"
-#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <charconv>
-#include <chrono>
 #include <cctype>
-#include <cmath>
 #include <cstdint>
 #include <cwctype>
 #include <filesystem>
@@ -54,24 +46,19 @@ namespace fs = std::filesystem;
 constexpr wchar_t window_class_name[] = L"NegativeScreen.Native.Window";
 constexpr UINT tray_message = WM_APP + 1;
 constexpr UINT second_instance_message = WM_APP + 42;
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
 constexpr UINT api_toggle_message = WM_APP + 50;
 constexpr UINT api_enable_message = WM_APP + 51;
 constexpr UINT api_disable_message = WM_APP + 52;
 constexpr UINT api_effect_message = WM_APP + 53;
-#endif
 constexpr UINT_PTR transition_timer_id = 1;
 constexpr UINT hotkey_toggle_id = 42;
 constexpr UINT hotkey_exit_id = 43;
-constexpr UINT hotkey_restore_id = 44;
 constexpr UINT hotkey_effect_id_base = 100;
 constexpr UINT menu_toggle_id = 1000;
 constexpr UINT menu_edit_config_id = 1001;
 constexpr UINT menu_about_id = 1002;
 constexpr UINT menu_exit_id = 1003;
-constexpr UINT menu_restore_id = 1004;
 constexpr UINT menu_effect_id_base = 1100;
-constexpr std::string_view emergency_restore_hotkey{"win+alt+R"};
 
 struct Hotkey
 {
@@ -87,7 +74,7 @@ struct Settings
     std::string api_uri{"http://localhost:8990/"};
     bool smooth_transitions{true};
     bool smooth_toggles{true};
-    bool active_on_startup{false};
+    bool active_on_startup{true};
     bool show_aero_warning{true};
     bool enable_api{false};
     int main_loop_refresh_time{100};
@@ -288,7 +275,7 @@ struct Configuration
            << "SmoothToggles=true\n"
            << "MainLoopRefreshTime=100\n"
            << "InitialColorEffect=\"Smart Inversion\"\n"
-           << "ActiveOnStartup=false\n"
+           << "ActiveOnStartup=true\n"
            << "ShowAeroWarning=true\n"
            << "EnableApi=false\n"
            << "ApiListeningUri=http://localhost:8990/\n\n";
@@ -334,7 +321,7 @@ struct Configuration
     {
         throw std::runtime_error("Unable to find the user's AppData directory.");
     }
-    return fs::path(path) / L"NegativeScreen-CPP";
+    return fs::path(path) / L"NegativeScreen";
 }
 
 [[nodiscard]] std::string read_file(const fs::path& path)
@@ -359,8 +346,8 @@ struct Configuration
 {
     Configuration config;
     const auto directory = executable_directory();
-    config.executable_config_path = directory / L"negativescreen-cpp.conf";
-    config.appdata_config_path = appdata_directory() / L"negativescreen-cpp.conf";
+    config.executable_config_path = directory / L"negativescreen.conf";
+    config.appdata_config_path = appdata_directory() / L"negativescreen.conf";
 
     std::string content;
     if (fs::exists(config.appdata_config_path))
@@ -544,35 +531,18 @@ using SetDesktopColorEffect = BOOL(WINAPI*)(NativeColorEffect*);
 using MagnificationInitialize = BOOL(WINAPI*)();
 using MagnificationUninitialize = BOOL(WINAPI*)();
 
-class NativeDisplayAdapter final : public negativescreen::DisplayAdapter
+[[nodiscard]] NativeColorEffect to_native_matrix(const Matrix5x5& matrix)
 {
-public:
-    explicit NativeDisplayAdapter(SetDesktopColorEffect apply)
-        : apply_(apply)
+    NativeColorEffect result{};
+    for (std::size_t row = 0; row < 5; ++row)
     {
-    }
-
-    [[nodiscard]] bool apply(const Matrix5x5& matrix) noexcept override
-    {
-        NativeColorEffect native{};
-        for (std::size_t row = 0; row < 5; ++row)
+        for (std::size_t column = 0; column < 5; ++column)
         {
-            for (std::size_t column = 0; column < 5; ++column)
-            {
-                if (!std::isfinite(matrix[row][column]))
-                {
-                    return false;
-                }
-                native.values[row][column] = matrix[row][column];
-            }
+            result.values[row][column] = matrix[row][column];
         }
-        SetLastError(ERROR_SUCCESS);
-        return apply_ != nullptr && apply_(&native) != FALSE;
     }
-
-private:
-    SetDesktopColorEffect apply_{};
-};
+    return result;
+}
 
 [[nodiscard]] std::wstring matrix_effect_name(const ColorEffect& effect)
 {
@@ -605,6 +575,300 @@ private:
     }
     return hash;
 }
+
+class App;
+
+class ApiServer
+{
+public:
+    ApiServer(HWND window, const std::vector<ColorEffect>& effects)
+        : window_(window), effects_(effects)
+    {
+    }
+
+    ApiServer(const ApiServer&) = delete;
+    ApiServer& operator=(const ApiServer&) = delete;
+
+    ~ApiServer()
+    {
+        stop();
+    }
+
+    void start(const std::string& uri)
+    {
+        if (uri.rfind("http://", 0) != 0)
+        {
+            throw std::invalid_argument("The native API supports HTTP listening prefixes only.");
+        }
+        const auto authority_start = std::string_view(uri).substr(7);
+        const auto authority_end = authority_start.find_first_of("/?#");
+        const auto authority = authority_start.substr(0, authority_end);
+        const auto colon = authority.rfind(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 == authority.size())
+        {
+            throw std::invalid_argument("ApiListeningUri must contain a host and port.");
+        }
+        const std::string host(authority.substr(0, colon));
+        const std::string port(authority.substr(colon + 1));
+        unsigned int port_number{};
+        const auto parsed = std::from_chars(port.data(), port.data() + port.size(), port_number);
+        if (parsed.ec != std::errc{} || parsed.ptr != port.data() + port.size()
+            || port_number == 0 || port_number > 65535)
+        {
+            throw std::invalid_argument("ApiListeningUri has an invalid port.");
+        }
+
+        WSADATA winsock_data{};
+        const int startup_result = WSAStartup(MAKEWORD(2, 2), &winsock_data);
+        if (startup_result != 0)
+        {
+            throw std::runtime_error("WSAStartup failed: " + std::to_string(startup_result));
+        }
+        winsock_started_ = true;
+
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        hints.ai_flags = AI_PASSIVE;
+        addrinfo* addresses = nullptr;
+        const std::string bind_host = host == "+" || host == "*" ? "" :
+            (lower_ascii(host) == "localhost" ? "127.0.0.1" : host);
+        const int lookup_result = getaddrinfo(bind_host.empty() ? nullptr : bind_host.c_str(),
+            port.c_str(), &hints, &addresses);
+        if (lookup_result != 0)
+        {
+            stop();
+            throw std::runtime_error("Unable to resolve ApiListeningUri host.");
+        }
+
+        SOCKET server = INVALID_SOCKET;
+        for (auto* address = addresses; address != nullptr; address = address->ai_next)
+        {
+            server = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+            if (server == INVALID_SOCKET)
+            {
+                continue;
+            }
+            BOOL reuse = TRUE;
+            setsockopt(server, SOL_SOCKET, SO_REUSEADDR,
+                reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+            if (bind(server, address->ai_addr, static_cast<int>(address->ai_addrlen)) == 0
+                && listen(server, SOMAXCONN) == 0)
+            {
+                break;
+            }
+            closesocket(server);
+            server = INVALID_SOCKET;
+        }
+        freeaddrinfo(addresses);
+        if (server == INVALID_SOCKET)
+        {
+            const int error = WSAGetLastError();
+            stop();
+            throw std::runtime_error("Unable to listen on ApiListeningUri (Winsock "
+                + std::to_string(error) + ").");
+        }
+
+        listener_.store(server);
+        running_.store(true);
+        try
+        {
+            worker_ = std::thread(&ApiServer::listen_loop, this);
+        }
+        catch (...)
+        {
+            stop();
+            throw;
+        }
+    }
+
+    void stop()
+    {
+        running_.store(false);
+        const SOCKET server = listener_.exchange(INVALID_SOCKET);
+        if (server != INVALID_SOCKET)
+        {
+            shutdown(server, SD_BOTH);
+            closesocket(server);
+        }
+        if (worker_.joinable())
+        {
+            worker_.join();
+        }
+        if (winsock_started_)
+        {
+            WSACleanup();
+            winsock_started_ = false;
+        }
+    }
+
+private:
+    void listen_loop()
+    {
+        while (running_.load())
+        {
+            const SOCKET server = listener_.load();
+            if (server == INVALID_SOCKET)
+            {
+                break;
+            }
+            fd_set readable{};
+            FD_ZERO(&readable);
+            FD_SET(server, &readable);
+            timeval wait_time{0, 250000};
+            const int ready = select(0, &readable, nullptr, nullptr, &wait_time);
+            if (ready == 0)
+            {
+                continue;
+            }
+            if (ready == SOCKET_ERROR)
+            {
+                if (!running_.load())
+                {
+                    break;
+                }
+                continue;
+            }
+            const SOCKET client = accept(server, nullptr, nullptr);
+            if (client == INVALID_SOCKET)
+            {
+                if (running_.load())
+                {
+                    Sleep(50);
+                }
+                continue;
+            }
+            DWORD timeout_ms = 2000;
+            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+                reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+            handle_client(client);
+            shutdown(client, SD_BOTH);
+            closesocket(client);
+        }
+    }
+
+    void handle_client(SOCKET client)
+    {
+        std::string request;
+        std::array<char, 2048> buffer{};
+        std::size_t header_end = std::string::npos;
+        std::size_t content_length = 0;
+        while (request.size() < 8192)
+        {
+            const int received = recv(client, buffer.data(), static_cast<int>(buffer.size()), 0);
+            if (received <= 0)
+            {
+                break;
+            }
+            request.append(buffer.data(), static_cast<std::size_t>(received));
+            header_end = request.find("\r\n\r\n");
+            if (header_end != std::string::npos)
+            {
+                std::istringstream headers(request.substr(0, header_end));
+                std::string line;
+                std::getline(headers, line);
+                while (std::getline(headers, line))
+                {
+                    const auto separator = line.find(':');
+                    if (separator != std::string::npos
+                        && lower_ascii(trim(std::string_view(line).substr(0, separator))) == "content-length")
+                    {
+                        const auto value = trim(std::string_view(line).substr(separator + 1));
+                        const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
+                            content_length);
+                        if (parsed.ec != std::errc{} || content_length > 1024)
+                        {
+                            content_length = 1024;
+                        }
+                    }
+                }
+                if (request.size() >= header_end + 4 + content_length)
+                {
+                    break;
+                }
+            }
+        }
+
+        std::string response_text = "NegativeScreen C++20.";
+        if (header_end != std::string::npos)
+        {
+            const auto request_line_end = request.find("\r\n");
+            const std::string_view request_line(request.data(),
+                request_line_end == std::string::npos ? request.size() : request_line_end);
+            const auto method_end = request_line.find(' ');
+            const auto method = request_line.substr(0, method_end);
+            if (method == "POST")
+            {
+                const auto body_start = header_end + 4;
+                const auto available = request.size() > body_start ? request.size() - body_start : 0;
+                const auto body_length = std::min({content_length, available, std::size_t{1024}});
+                const std::string body = request.substr(body_start, body_length);
+                response_text = handle_command(body);
+            }
+        }
+        response_text += "\r\n";
+        std::ostringstream response;
+        response << "HTTP/1.1 200 OK\r\n"
+                 << "Content-Type: text/plain; charset=utf-8\r\n"
+                 << "Content-Length: " << response_text.size() << "\r\n"
+                 << "Connection: close\r\n\r\n"
+                 << response_text;
+        const std::string bytes = response.str();
+        std::size_t sent = 0;
+        while (sent < bytes.size())
+        {
+            const int result = send(client, bytes.data() + sent,
+                static_cast<int>(bytes.size() - sent), 0);
+            if (result <= 0)
+            {
+                break;
+            }
+            sent += static_cast<std::size_t>(result);
+        }
+    }
+
+    [[nodiscard]] std::string handle_command(const std::string& body) const
+    {
+        if (body == "TOGGLE")
+        {
+            PostMessageW(window_, api_toggle_message, 0, 0);
+            return "Ok.";
+        }
+        if (body == "ENABLE")
+        {
+            PostMessageW(window_, api_enable_message, 0, 0);
+            return "Ok.";
+        }
+        if (body == "DISABLE")
+        {
+            PostMessageW(window_, api_disable_message, 0, 0);
+            return "Ok.";
+        }
+        constexpr std::string_view set_prefix = "SET ";
+        if (body.rfind(set_prefix, 0) == 0)
+        {
+            const std::string_view name(body.data() + set_prefix.size(), body.size() - set_prefix.size());
+            for (std::size_t i = 0; i < effects_.size(); ++i)
+            {
+                if (effects_[i].name == name)
+                {
+                    PostMessageW(window_, api_effect_message, static_cast<WPARAM>(i), 0);
+                    return "Ok.";
+                }
+            }
+            return "Effect not found.";
+        }
+        return "Unrecognized command.";
+    }
+
+    HWND window_{};
+    const std::vector<ColorEffect>& effects_;
+    std::atomic<SOCKET> listener_{INVALID_SOCKET};
+    std::atomic<bool> running_{false};
+    std::thread worker_;
+    bool winsock_started_{};
+};
 
 class App
 {
@@ -647,23 +911,18 @@ public:
         {
             throw std::runtime_error("Unable to create the application message window.");
         }
+        api_server_ = std::make_unique<ApiServer>(window_, configuration_.effects);
+
         if (!initialize_magnification())
         {
             return 1;
         }
-        display_adapter_ = std::make_unique<NativeDisplayAdapter>(set_color_effect_);
-        display_controller_ = std::make_unique<negativescreen::DisplayController>(*display_adapter_);
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
-        api_server_ = std::make_unique<negativescreen::windows::HttpApiServer>(
-            window_, configuration_.effects);
-#endif
         create_tray_menu();
         add_tray_icon();
         register_hotkeys();
 
         if (configuration_.settings.enable_api)
         {
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
             try
             {
                 api_server_->start(configuration_.settings.api_uri);
@@ -672,15 +931,12 @@ public:
             {
                 show_balloon(L"Warning", utf8_to_wide(error.what()));
             }
-#else
-            show_balloon(L"Warning",
-                L"This build does not include the optional HTTP API. Reconfigure with "
-                L"NEGATIVE_SCREEN_ENABLE_HTTP_API=ON to enable it.");
-#endif
         }
         if (configuration_.settings.active_on_startup)
         {
-            set_enabled(true);
+            enabled_ = true;
+            start_transition(identity_matrix(), current_matrix_,
+                configuration_.settings.smooth_toggles);
         }
 
         MSG message{};
@@ -696,10 +952,6 @@ public:
 
     LRESULT handle_message(UINT message, WPARAM wparam, LPARAM lparam)
     {
-        if (shutting_down_ && message != WM_DESTROY && message != WM_NCDESTROY)
-        {
-            return 0;
-        }
         switch (message)
         {
         case tray_message:
@@ -730,32 +982,18 @@ public:
                 set_enabled(true);
             }
             return 0;
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
-        case negativescreen::windows::api_toggle_message:
-            if (!shutting_down_)
-            {
-                toggle();
-            }
+        case api_toggle_message:
+            toggle();
             return 0;
-        case negativescreen::windows::api_enable_message:
-            if (!shutting_down_)
-            {
-                set_enabled(true);
-            }
+        case api_enable_message:
+            set_enabled(true);
             return 0;
-        case negativescreen::windows::api_disable_message:
-            if (!shutting_down_)
-            {
-                set_enabled(false);
-            }
+        case api_disable_message:
+            set_enabled(false);
             return 0;
-        case negativescreen::windows::api_effect_message:
-            if (!shutting_down_)
-            {
-                select_effect(static_cast<std::size_t>(wparam));
-            }
+        case api_effect_message:
+            select_effect(static_cast<std::size_t>(wparam));
             return 0;
-#endif
         case WM_CLOSE:
             shutdown();
             DestroyWindow(window_);
@@ -769,6 +1007,15 @@ public:
     }
 
 private:
+    static Matrix5x5 identity_matrix()
+    {
+        return {{{{1, 0, 0, 0, 0}},
+            {{0, 1, 0, 0, 0}},
+            {{0, 0, 1, 0, 0}},
+            {{0, 0, 0, 1, 0}},
+            {{0, 0, 0, 0, 1}}}};
+    }
+
     static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
     {
         App* app = reinterpret_cast<App*>(GetWindowLongPtrW(window, GWLP_USERDATA));
@@ -837,8 +1084,6 @@ private:
             throw std::runtime_error("Unable to create the system-tray menu.");
         }
 
-        AppendMenuW(context_menu_, MF_STRING, menu_restore_id,
-            L"&Restore Normal Colours\tWin+Alt+R");
         AppendMenuW(context_menu_, MF_STRING, menu_toggle_id, L"&Toggle Inversion");
         AppendMenuW(context_menu_, MF_POPUP, reinterpret_cast<UINT_PTR>(effects_menu_), L"Change &Mode");
         for (std::size_t i = 0; i < configuration_.effects.size(); ++i)
@@ -878,22 +1123,8 @@ private:
     void register_hotkeys()
     {
         std::string failures;
-        std::string emergency_failure;
-        const auto register_one = [this, &failures, &emergency_failure](
-                                      UINT id, const std::string& text)
+        const auto register_one = [this, &failures](UINT id, const std::string& text)
         {
-            const auto record_failure = [id, &failures, &emergency_failure](
-                                            const std::string& reason)
-            {
-                if (id == hotkey_restore_id)
-                {
-                    emergency_failure = reason;
-                }
-                else
-                {
-                    failures += "\n - " + reason;
-                }
-            };
             try
             {
                 const auto hotkey = parse_hotkey(text);
@@ -903,16 +1134,15 @@ private:
                 }
                 else
                 {
-                    record_failure(text + ": " + wide_to_utf8(format_windows_error(GetLastError())));
+                    failures += "\n - " + text + ": " + wide_to_utf8(format_windows_error(GetLastError()));
                 }
             }
             catch (const std::exception& error)
             {
-                record_failure(text + ": " + error.what());
+                failures += "\n - " + text + ": " + error.what();
             }
         };
 
-        register_one(hotkey_restore_id, std::string(emergency_restore_hotkey));
         register_one(hotkey_toggle_id, configuration_.settings.toggle_hotkey);
         register_one(hotkey_exit_id, configuration_.settings.exit_hotkey);
         for (std::size_t i = 0; i < configuration_.effects.size(); ++i)
@@ -922,11 +1152,6 @@ private:
                 register_one(hotkey_effect_id_base + static_cast<UINT>(i),
                     configuration_.effects[i].hotkey);
             }
-        }
-        if (!emergency_failure.empty())
-        {
-            show_error(L"Required emergency restore shortcut Win+Alt+R could not be registered: "
-                + utf8_to_wide(emergency_failure));
         }
         if (!failures.empty())
         {
@@ -945,10 +1170,6 @@ private:
 
     void show_context_menu()
     {
-        if (shutting_down_)
-        {
-            return;
-        }
         POINT cursor{};
         GetCursorPos(&cursor);
         SetForegroundWindow(window_);
@@ -958,10 +1179,6 @@ private:
 
     void handle_menu_command(UINT command)
     {
-        if (shutting_down_)
-        {
-            return;
-        }
         if (command == menu_toggle_id)
         {
             toggle();
@@ -969,10 +1186,6 @@ private:
         else if (command == menu_edit_config_id)
         {
             edit_configuration();
-        }
-        else if (command == menu_restore_id)
-        {
-            restore_normal_colours();
         }
         else if (command == menu_about_id)
         {
@@ -995,17 +1208,9 @@ private:
 
     void handle_hotkey(UINT id)
     {
-        if (shutting_down_)
-        {
-            return;
-        }
         if (id == hotkey_exit_id)
         {
             PostMessageW(window_, WM_CLOSE, 0, 0);
-        }
-        else if (id == hotkey_restore_id)
-        {
-            restore_normal_colours();
         }
         else if (id == hotkey_toggle_id)
         {
@@ -1020,44 +1225,31 @@ private:
 
     void toggle()
     {
-        if (shutting_down_ || !display_controller_)
-        {
-            return;
-        }
-        set_enabled(!display_controller_->requested_enabled());
+        set_enabled(!enabled_);
     }
 
     void set_enabled(bool enabled)
     {
-        if (shutting_down_ || !display_controller_)
+        if (enabled_ == enabled)
         {
             return;
         }
-        if (display_controller_->recovery_required())
+        enabled_ = enabled;
+        if (enabled_)
         {
-            if (enabled)
-            {
-                show_balloon(L"Warning",
-                    L"Activation is blocked until normal-colour restoration succeeds.");
-            }
-            else if (!display_controller_->emergency_restore())
-            {
-                show_error(L"Unable to restore normal colours; display state is uncertain.");
-            }
-            return;
+            start_transition(identity_matrix(), current_matrix_,
+                configuration_.settings.smooth_toggles);
         }
-        if (display_controller_->requested_enabled() == enabled
-            && (display_controller_->has_pending_frames()
-                || display_controller_->applied_enabled() == enabled))
+        else
         {
-            return;
+            start_transition(applied_matrix_, identity_matrix(),
+                configuration_.settings.smooth_toggles);
         }
-        start_transition(enabled, configuration_.settings.smooth_toggles);
     }
 
     void select_effect(std::size_t index)
     {
-        if (shutting_down_ || index >= configuration_.effects.size())
+        if (index >= configuration_.effects.size())
         {
             return;
         }
@@ -1066,75 +1258,78 @@ private:
         CheckMenuRadioItem(effects_menu_, menu_effect_id_base,
             menu_effect_id_base + static_cast<UINT>(configuration_.effects.size() - 1),
             menu_effect_id_base + static_cast<UINT>(index), MF_BYCOMMAND);
-        if (display_controller_->requested_enabled())
+        if (enabled_)
         {
-            start_transition(true, configuration_.settings.smooth_transitions);
+            start_transition(applied_matrix_, current_matrix_,
+                configuration_.settings.smooth_transitions);
         }
     }
 
-    void start_transition(bool enabled, bool smooth)
+    void start_transition(const Matrix5x5& from, const Matrix5x5& to, bool smooth)
     {
-        if (shutting_down_ || !display_controller_
-            || display_controller_->recovery_required())
+        if (window_ != nullptr)
         {
-            return;
+            KillTimer(window_, transition_timer_id);
         }
-        KillTimer(window_, transition_timer_id);
-        display_controller_->request(enabled, current_matrix_, smooth ? 10 : 1);
-        if (!display_controller_->has_pending_frames())
+        transition_frames_.clear();
+        transition_index_ = 0;
+        if (smooth)
         {
-            return;
+            transition_frames_ = negativescreen::interpolate(from, to);
         }
-        if (!smooth)
+        else
         {
-            apply_next_frame();
+            transition_frames_.push_back(to);
         }
-        else if (SetTimer(window_, transition_timer_id, 15, nullptr) == 0)
+        if (transition_frames_.size() == 1)
         {
-            const bool restored = display_controller_->emergency_restore();
-            show_balloon(L"Warning",
-                restored
-                    ? L"Unable to create the transition timer; the transition was cancelled."
-                    : L"Unable to create the transition timer or restore the identity matrix.");
+            apply_frame(transition_frames_.front());
         }
-    }
-
-    void restore_normal_colours()
-    {
-        if (shutting_down_ || !display_controller_)
+        else
         {
-            return;
+            SetTimer(window_, transition_timer_id, 15, nullptr);
         }
-        KillTimer(window_, transition_timer_id);
-        if (!display_controller_->emergency_restore(true))
-        {
-            show_error(L"Unable to restore normal colours; display state is uncertain and "
-                L"activation is blocked until restoration succeeds.");
-            return;
-        }
-        show_balloon(L"Information", L"Normal colours restored.");
     }
 
     void apply_next_frame()
     {
-        if (shutting_down_ || !display_controller_)
-        {
-            return;
-        }
-        if (!display_controller_->apply_next())
+        if (transition_index_ >= transition_frames_.size())
         {
             KillTimer(window_, transition_timer_id);
-            show_balloon(L"Warning",
-                display_controller_->recovery_required()
-                    ? L"Unable to apply the selected effect and restore normal colours; "
-                      L"display state is uncertain and activation is blocked."
-                    : L"Unable to apply the selected effect; normal colours were restored.");
+            transition_frames_.clear();
             return;
         }
-        if (!display_controller_->has_pending_frames())
+        apply_frame(transition_frames_[transition_index_++]);
+        if (transition_index_ >= transition_frames_.size())
         {
             KillTimer(window_, transition_timer_id);
+            transition_frames_.clear();
         }
+    }
+
+    bool apply_native(const Matrix5x5& matrix)
+    {
+        NativeColorEffect native_matrix = to_native_matrix(matrix);
+        SetLastError(ERROR_SUCCESS);
+        if (!set_color_effect_(&native_matrix))
+        {
+            show_balloon(L"Warning", L"Unable to apply the selected color effect: "
+                + format_windows_error(GetLastError()));
+            return false;
+        }
+        return true;
+    }
+
+    void apply_frame(const Matrix5x5& matrix)
+    {
+        if (!apply_native(matrix))
+        {
+            enabled_ = false;
+            transition_frames_.clear();
+            KillTimer(window_, transition_timer_id);
+            return;
+        }
+        applied_matrix_ = matrix;
     }
 
     void show_balloon(const std::wstring& title, const std::wstring& message)
@@ -1228,27 +1423,16 @@ private:
         {
             KillTimer(window_, transition_timer_id);
         }
-        if (magnification_initialized_ && display_controller_)
-        {
-            if (!display_controller_->restore())
-            {
-                show_error(L"Unable to restore the identity display matrix during shutdown.");
-            }
-        }
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
         if (api_server_)
         {
             api_server_->stop();
             api_server_.reset();
         }
-#endif
         unregister_hotkeys();
         if (magnification_initialized_)
         {
-            if (mag_uninitialize_ != nullptr && !mag_uninitialize_())
-            {
-                show_error(L"MagUninitialize failed: " + format_windows_error(GetLastError()));
-            }
+            apply_native(identity_matrix());
+            mag_uninitialize_();
             magnification_initialized_ = false;
         }
         if (tray_icon_added_)
@@ -1285,16 +1469,16 @@ private:
     SetDesktopColorEffect set_color_effect_{};
     MagnificationInitialize mag_initialize_{};
     MagnificationUninitialize mag_uninitialize_{};
-    std::unique_ptr<NativeDisplayAdapter> display_adapter_;
-    std::unique_ptr<negativescreen::DisplayController> display_controller_;
-#if defined(NEGATIVE_SCREEN_ENABLE_HTTP_API)
-    std::unique_ptr<negativescreen::windows::HttpApiServer> api_server_;
-#endif
+    std::unique_ptr<ApiServer> api_server_;
     std::vector<UINT> registered_hotkeys_;
+    std::vector<Matrix5x5> transition_frames_;
     Matrix5x5 current_matrix_{};
+    Matrix5x5 applied_matrix_{identity_matrix()};
     std::size_t current_effect_index_{};
+    std::size_t transition_index_{};
     bool magnification_initialized_{};
     bool tray_icon_added_{};
+    bool enabled_{};
     bool shutting_down_{};
 };
 

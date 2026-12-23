@@ -1,70 +1,35 @@
-# NegativeScreen C++20 port
+# NegativeScreen C++20 core
 
-This is an **unofficial C++20 port** of [NegativeScreen](https://github.com/mlaily/NegativeScreen), originally authored by Melvyn Laïly. It is not affiliated with or endorsed by the original author. The conversion and subsequent modifications were assisted by GitHub Copilot; this repository's current review/update date is 2026-12-23.
+This repository contains a C++20 port of NegativeScreen. The reusable core provides the built-in 5x5 color matrices, custom matrix parsing, color transformation, effect lookup, and smooth matrix interpolation. On Windows, the `negative_screen` application also provides a native system-tray menu, global hotkeys, Windows Magnification API integration, single-instance activation, configuration editing, and the optional HTTP command API.
 
-The port is distributed under **GNU GPL version 3 or (at your option) any later version**, consistent with the original source notices. Copyright 2011-2017 Melvyn Laïly. See both [LICENSE](LICENSE) and [LICENSE.txt](LICENSE.txt); their GPLv3 terms are the same, with differing FSF/GPL URL variants retained.
+The desktop shell is Windows-only and cannot run on Meta Quest. For Unreal Engine, use the portable `NegativeScreen::Core` target or add `include/negative_screen/negative_screen.hpp` and `src/negative_screen.cpp` to a module, then apply a matrix in a material/shader to avoid per-pixel CPU work. The optional HTTP listener implements `TOGGLE`, `ENABLE`, `DISABLE`, and `SET <effect name>`; it supports `http://` prefixes (not HTTPS), and defaults to localhost.
 
-## Project structure
-
-- `include/negative_screen/negative_screen.hpp` and `src/negative_screen.cpp`: portable matrices, the 20 original built-in effects, strict matrix/custom-effect parsing, color application, and interpolation.
-- `include/negative_screen/display_controller.hpp` and `src/display_controller.cpp`: requested/applied display state, transitions, failure recovery, and adapter boundary. Tests use a fake display adapter.
-- `include/negative_screen/http_protocol.hpp` and `src/http_protocol.cpp`: bounded HTTP request and loopback-address validation, independently testable without networking.
-- `src/windows_app.cpp`: Windows tray shell, hotkeys, Magnification integration, isolated configuration, and transition timer.
-- `src/windows_http_api.cpp`: optional Windows HTTP worker, compiled only when explicitly enabled.
-- `main.cpp`: CLI for effect listing and normalized RGBA color transformation; also the non-Windows fallback executable source.
-- `tests/negative_screen_tests.cpp`: offline unit and regression tests registered with CTest.
-- `CMakeLists.txt`: C++20 core, CLI, platform executable, tests, and the opt-in HTTP build option.
-
-The reusable core has no third-party library dependency. The Windows application uses Windows SDK libraries (`shell32`, `dwmapi`, and optionally Winsock); MinGW builds may use compiler runtime DLLs.
-
-## Build and test
-
-The Windows Visual Studio generator is multi-configuration. Select the configuration at build/test time; CTest runs tests serially unless explicitly asked otherwise.
+## Build and run
 
 ```powershell
 cmake -S . -B build
-cmake --build build --config Debug
-ctest --test-dir build -C Debug --output-on-failure
-cmake --build build --config Release
-ctest --test-dir build -C Release --output-on-failure
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
-List effects or transform a normalized color with the CLI:
+On Windows, run `negative_screen` for the tray application. Use `negative_screen_cli --list` to list effects or transform a normalized color with:
 
-```powershell
-.\build\Debug\negative_screen_cli.exe --list
-.\build\Debug\negative_screen_cli.exe --apply "Simple Inversion" 1 0 0
+```text
+negative_screen_cli --apply "Simple Inversion" 1 0 0
 ```
 
-CLI RGBA components must be finite values in `[0, 1]`; alpha defaults to `1`. Matrix coefficients may be any finite `float`; they are not clamped. Parsing, multiplication, application, or interpolation rejects malformed/non-finite values and throws if a calculation exceeds the finite `float` result range. Color-effect output may legitimately be outside `[0, 1]`.
+Custom effects can be read from configuration text with `parse_custom_effects`. Each definition uses the original format: an effect name followed by `=`, an optional hotkey, and five brace-delimited rows of five comma-separated values.
 
-## Windows configuration isolation
+## Color-effect comparison
 
-Configuration lookup is:
+The Author reports a Greenshot screenshot comparison of the C++20 built-in effects against NegativeScreen 2.6.1, using the same tested display and `original_pattern.png`. All 20 effects matched 20 of 20 sampled RGB colors each: 400/400 samples, 1,200/1,200 channels, and a maximum difference of zero.
 
-1. `%APPDATA%\NegativeScreen-CPP\negativescreen-cpp.conf`
-2. `negativescreen-cpp.conf` beside this executable
-3. embedded defaults
+An extended comparison covered 15,735,600 pixels inside the color patches. It found 15,735,456 identical pixels and 144 differences, all attributed to the mouse cursor in the C++ Deuteranopia screenshot; visual inspection confirmed the underlying patch color matched. Both comparison sets contained identical `original_pattern.png` files.
 
-The port does not read or migrate the original application's `%APPDATA%\NegativeScreen\negativescreen.conf`. To import settings, the Author must explicitly copy/edit the original configuration into one of the port-specific paths. The port's embedded `ActiveOnStartup` default is `false`; explicitly setting it to `true` opts in to startup activation.
+These results apply to the tested display, pattern, and built-in effects. They do not establish equivalence for every possible input color, transition timing, crash recovery, or other Windows application behavior.
 
-## Optional HTTP API
+## Accepted working version
 
-The API is disabled at both build and runtime by default. To compile its Windows listener, explicitly configure with `-DNEGATIVE_SCREEN_ENABLE_HTTP_API=ON`; the default is `OFF`. Even in an enabled build, runtime configuration must set `EnableApi=true`.
+This tested working version supersedes the earlier application implementation in this repository. Earlier commits remain unchanged in Git history.
 
-The listener only binds a resolved IPv4 loopback address; wildcard and non-loopback hosts are rejected. It accepts a bounded HTTP/1.x `POST /` with one valid `Content-Length` and exact commands `TOGGLE`, `ENABLE`, `DISABLE`, or `SET <effect name>`. It rejects incomplete/malformed/oversized requests, transfer encodings, and requests containing an `Origin` header. A `202 Accepted` response means the command was queued to the UI thread, not that the display operation succeeded. Requests have a two-second overall budget; shutdown cancels the worker within its short polling interval. The API remains unauthenticated and unencrypted, so it must not be exposed through a proxy or other forwarding mechanism.
-
-## Intentional differences from the original application
-
-- This C++20 port adds a portable core, CLI, and non-Windows fallback; the original is a Windows/.NET desktop application.
-- Startup activation is inactive by default here (the original default is active).
-- Configuration names and AppData directory are port-specific; importing the original configuration is manual and explicit.
-- The HTTP listener requires a build-time opt-in as well as `EnableApi=true`, binds loopback only, validates requests strictly, and acknowledges queueing with HTTP 202. The original listener allowed configurable non-local prefixes.
-- CLI color inputs are constrained to finite normalized RGBA values. Matrix coefficients remain finite floats without clamping; malformed text and arithmetic overflow fail explicitly.
-- The shell defaults to making no display API calls at startup. It restores the identity matrix on shutdown only if it previously made a display call; the Windows API does not provide this port with the prior matrix, so it cannot restore another application's effect.
-- An ordinary disable before this app has touched the display does not submit an identity matrix. The tray menu's **Restore Normal Colours** command and **Win+Alt+R** emergency shortcut explicitly submit identity. If identity restoration fails, the applied state is unknown and activation remains blocked until restoration succeeds. The app ignores activation messages after shutdown begins.
-- This repository has no automatic updater, installer, or Unreal Engine integration guidance.
-
-## Original source and baseline
-
-The original repository's source notices identify Melvyn Laïly, copyright 2011-2017, and GPL-3.0-or-later. Upstream's latest published release is `Release_2.6.1` (2021-04-10; tag commit `d252909c58cacd7449ee6507a09c69fc680e376f`). The 20 built-in effect definitions correspond to the original 2.6.1 default configuration, but this port does not record its conversion commit or a source checksum; the exact conversion baseline is therefore not proven.
+This port is based on [mlaily/NegativeScreen](https://github.com/mlaily/NegativeScreen), Copyright 2011-2017 Melvyn Laïly, and is distributed under GPL-3.0-or-later; see [LICENSE.txt](LICENSE.txt).

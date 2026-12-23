@@ -24,7 +24,6 @@ struct ColorEffect
 
 [[nodiscard]] const std::vector<ColorEffect>& builtin_effects();
 [[nodiscard]] std::optional<ColorEffect> find_effect(std::string_view name);
-void validate_matrix(const Matrix5x5& matrix);
 [[nodiscard]] Matrix5x5 multiply(const Matrix5x5& left, const Matrix5x5& right);
 [[nodiscard]] std::array<float, 4> apply(
     const Matrix5x5& matrix,

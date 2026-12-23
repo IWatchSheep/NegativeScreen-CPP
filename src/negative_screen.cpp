@@ -261,24 +261,8 @@ std::optional<ColorEffect> find_effect(std::string_view name)
     return *found;
 }
 
-void validate_matrix(const Matrix5x5& matrix)
-{
-    for (const auto& row : matrix)
-    {
-        for (const float value : row)
-        {
-            if (!std::isfinite(value))
-            {
-                throw std::invalid_argument("Color matrix coefficients must be finite.");
-            }
-        }
-    }
-}
-
 Matrix5x5 multiply(const Matrix5x5& left, const Matrix5x5& right)
 {
-    validate_matrix(left);
-    validate_matrix(right);
     Matrix5x5 result{};
     for (std::size_t row = 0; row < 5; ++row)
     {
@@ -286,14 +270,7 @@ Matrix5x5 multiply(const Matrix5x5& left, const Matrix5x5& right)
         {
             for (std::size_t inner = 0; inner < 5; ++inner)
             {
-                const float product = left[row][inner] * right[inner][column];
-                const float sum = result[row][column] + product;
-                if (!std::isfinite(product) || !std::isfinite(sum))
-                {
-                    throw std::overflow_error(
-                        "Color matrix multiplication exceeds the finite float range.");
-                }
-                result[row][column] = sum;
+                result[row][column] += left[row][inner] * right[inner][column];
             }
         }
     }
@@ -302,28 +279,13 @@ Matrix5x5 multiply(const Matrix5x5& left, const Matrix5x5& right)
 
 std::array<float, 4> apply(const Matrix5x5& matrix, const std::array<float, 4>& rgba)
 {
-    validate_matrix(matrix);
-    for (const float component : rgba)
-    {
-        if (!std::isfinite(component))
-        {
-            throw std::invalid_argument("Color components must be finite.");
-        }
-    }
-
     const std::array<float, 5> input{rgba[0], rgba[1], rgba[2], rgba[3], 1.0f};
     std::array<float, 4> output{};
     for (std::size_t column = 0; column < output.size(); ++column)
     {
         for (std::size_t row = 0; row < input.size(); ++row)
         {
-            const float product = input[row] * matrix[row][column];
-            const float sum = output[column] + product;
-            if (!std::isfinite(product) || !std::isfinite(sum))
-            {
-                throw std::overflow_error("Color transformation exceeds the finite float range.");
-            }
-            output[column] = sum;
+            output[column] += input[row] * matrix[row][column];
         }
     }
     return output;
@@ -335,24 +297,18 @@ std::vector<Matrix5x5> interpolate(const Matrix5x5& from, const Matrix5x5& to, s
     {
         throw std::invalid_argument("Interpolation requires at least one step.");
     }
-    validate_matrix(from);
-    validate_matrix(to);
 
     std::vector<Matrix5x5> frames;
     frames.reserve(steps);
     for (std::size_t step = 1; step <= steps; ++step)
     {
         Matrix5x5 frame{};
-        const double amount = static_cast<double>(step) / static_cast<double>(steps);
+        const float amount = static_cast<float>(step) / static_cast<float>(steps);
         for (std::size_t row = 0; row < 5; ++row)
         {
             for (std::size_t column = 0; column < 5; ++column)
             {
-                const double value = static_cast<double>(from[row][column])
-                    + amount * (static_cast<double>(to[row][column]) - from[row][column]);
-                frame[row][column] = step == steps
-                    ? to[row][column]
-                    : static_cast<float>(value);
+                frame[row][column] = std::lerp(from[row][column], to[row][column], amount);
             }
         }
         frames.push_back(frame);
@@ -365,20 +321,12 @@ Matrix5x5 parse_matrix(std::string_view text)
     Matrix5x5 matrix{};
     std::size_t row = 0;
     std::size_t position = 0;
-    while (true)
+    std::size_t previous_end = 0;
+    while ((position = text.find('{', position)) != std::string_view::npos)
     {
-        while (position < text.size()
-            && std::isspace(static_cast<unsigned char>(text[position])) != 0)
+        if (!trim(text.substr(previous_end, position - previous_end)).empty())
         {
-            ++position;
-        }
-        if (position == text.size())
-        {
-            break;
-        }
-        if (text[position] != '{')
-        {
-            throw std::invalid_argument("Unexpected text outside a color matrix row.");
+            throw std::invalid_argument("Unexpected text outside color matrix rows.");
         }
         const auto end = text.find('}', position + 1);
         if (end == std::string_view::npos)
@@ -418,6 +366,12 @@ Matrix5x5 parse_matrix(std::string_view text)
         }
         ++row;
         position = end + 1;
+        previous_end = position;
+    }
+
+    if (!trim(text.substr(previous_end)).empty())
+    {
+        throw std::invalid_argument("Unexpected text outside color matrix rows.");
     }
 
     if (row != matrix.size())
@@ -482,19 +436,11 @@ std::vector<ColorEffect> parse_custom_effects(std::string_view configuration)
                     }
                 }
             }
-            else if (!pending && line.find_first_of("{}") != std::string_view::npos)
-            {
-                throw std::invalid_argument("A matrix row must follow an effect definition.");
-            }
             else if (pending)
             {
                 const auto first_row = line.find('{');
                 if (first_row != std::string_view::npos)
                 {
-                    if (first_row != 0)
-                    {
-                        throw std::invalid_argument("Unexpected text before a color matrix row.");
-                    }
                     if (pending->matrix_text.empty())
                     {
                         pending->matrix_text = std::string(line.substr(first_row));
@@ -516,6 +462,10 @@ std::vector<ColorEffect> parse_custom_effects(std::string_view configuration)
                         pending.reset();
                     }
                 }
+            }
+            else if (line.front() == '{')
+            {
+                throw std::invalid_argument("Unexpected matrix row without an effect definition.");
             }
         }
 

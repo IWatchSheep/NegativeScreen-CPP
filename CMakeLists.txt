@@ -2,12 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 project(NegativeScreen LANGUAGES CXX)
 
 option(BUILD_TESTING "Build the unit tests" ON)
-option(NEGATIVE_SCREEN_ENABLE_HTTP_API
-    "Compile the optional loopback-only Windows HTTP command API" OFF)
 
 add_library(negative_screen_core
-    src/display_controller.cpp
-    src/http_protocol.cpp
     src/negative_screen.cpp
 )
 add_library(NegativeScreen::Core ALIAS negative_screen_core)
@@ -19,12 +15,7 @@ target_link_libraries(negative_screen_cli PRIVATE NegativeScreen::Core)
 
 if(WIN32)
     add_executable(negative_screen WIN32 src/windows_app.cpp)
-    target_link_libraries(negative_screen PRIVATE NegativeScreen::Core shell32 dwmapi)
-    if(NEGATIVE_SCREEN_ENABLE_HTTP_API)
-        target_sources(negative_screen PRIVATE src/windows_http_api.cpp)
-        target_compile_definitions(negative_screen PRIVATE NEGATIVE_SCREEN_ENABLE_HTTP_API=1)
-        target_link_libraries(negative_screen PRIVATE ws2_32)
-    endif()
+    target_link_libraries(negative_screen PRIVATE NegativeScreen::Core shell32 dwmapi ws2_32)
 else()
     add_executable(negative_screen main.cpp)
     target_link_libraries(negative_screen PRIVATE NegativeScreen::Core)
@@ -35,14 +26,12 @@ if(BUILD_TESTING)
     add_executable(negative_screen_tests tests/negative_screen_tests.cpp)
     target_link_libraries(negative_screen_tests PRIVATE NegativeScreen::Core)
     add_test(NAME negative_screen_tests COMMAND negative_screen_tests)
-    foreach(invalid_component NaN Infinity 1.1)
-        string(TOLOWER "${invalid_component}" invalid_component_name)
-        add_test(NAME negative_screen_cli_rejects_${invalid_component_name}
-            COMMAND "${CMAKE_COMMAND}"
-                "-DCLI=$<TARGET_FILE:negative_screen_cli>"
-                "-DCOMPONENT=${invalid_component}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_rejects_component.cmake")
-    endforeach()
+    add_test(
+        NAME negative_screen_cli_rejects_invalid_components
+        COMMAND ${CMAKE_COMMAND}
+            "-DCLI=$<TARGET_FILE:negative_screen_cli>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_rejects_invalid_components.cmake"
+    )
 endif()
 
 if(MINGW)

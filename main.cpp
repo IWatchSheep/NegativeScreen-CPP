@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-
 #include "negative_screen/negative_screen.hpp"
 
 #include <array>
@@ -26,13 +24,9 @@ float parse_component(const char* text)
 {
     char* end = nullptr;
     const float value = std::strtof(text, &end);
-    if (end == text || *end != '\0')
+    if (end == text || *end != '\0' || !std::isfinite(value) || value < 0.0f || value > 1.0f)
     {
-        throw std::invalid_argument("Color components must be numbers.");
-    }
-    if (!std::isfinite(value) || value < 0.0f || value > 1.0f)
-    {
-        throw std::invalid_argument("Color components must be finite values in the range 0..1.");
+        throw std::invalid_argument("Color components must be finite numbers in [0, 1].");
     }
     return value;
 }

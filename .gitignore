@@ -107,3 +107,8 @@ __pycache__/
 
 CHATGPT_REVIEW.zip
 review-evidence/
+
+# Private screenshot and backup archives
+*.zip
+*.bundle
+screenshots/
