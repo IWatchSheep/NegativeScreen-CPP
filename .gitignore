@@ -66,3 +66,44 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# JetBrains CLion
+.idea/
+cmake-build-*/
+build/
+out/
+
+# Visual Studio and VS Code user settings
+.vs/
+.vscode/
+*.user
+*.suo
+CMakeUserPresets.json
+
+# Temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+*.rej
+*.swp
+*.swo
+*~
+
+# Local secrets and credentials
+.env
+.env.*
+!.env.example
+secrets.*
+*.secrets
+credentials.*
+*.credentials
+
+# Local caches
+.cache/
+__pycache__/
+*.py[cod]
+
+CHATGPT_REVIEW.zip
+review-evidence/
